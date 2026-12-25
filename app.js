@@ -23,8 +23,13 @@ const THAI_MONTHS = ['มกราคม', 'กุมภาพันธ์', '�
 const THAI_MONTHS_SHORT = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.',
     'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
 
+function currentMonthStr() {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
 let state = {
-    currentMonth: new Date().toISOString().slice(0, 7),
+    currentMonth: currentMonthStr(),
     income: {},
     transactions: [],
     logs: []
@@ -36,6 +41,7 @@ let chartMode = 'daily';
 let txSearchQuery = '';
 let txCategoryFilter = '';
 let activeTxId = null;
+let lastFocusedBeforeModal = null;
 
 // ============================================================
 // 2. INITIALIZATION
@@ -45,17 +51,30 @@ document.addEventListener('DOMContentLoaded', () => {
     normalizeState();
     initUI();
     initNetStatus();
+    initServiceWorker();
     renderAll();
 });
+
+function initServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    window.addEventListener('load', async () => {
+        try {
+            const reg = await navigator.serviceWorker.register('./sw.js');
+            if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        } catch (err) {
+            console.warn('Service Worker registration failed:', err);
+        }
+    });
+}
 
 // ============================================================
 // 3. STORAGE
 // ============================================================
 function normalizeState() {
     if (!state || typeof state !== 'object') {
-        state = { currentMonth: new Date().toISOString().slice(0, 7), income: {}, transactions: [], logs: [] };
+        state = { currentMonth: currentMonthStr(), income: {}, transactions: [], logs: [] };
     }
-    if (!state.currentMonth) state.currentMonth = new Date().toISOString().slice(0, 7);
+    if (!state.currentMonth) state.currentMonth = currentMonthStr();
     if (!state.income || typeof state.income !== 'object') state.income = {};
     if (!Array.isArray(state.transactions)) state.transactions = [];
     if (!Array.isArray(state.logs)) state.logs = [];
@@ -634,12 +653,14 @@ function renderTransactions() {
 
     const grouped = {};
     transactions.forEach(tx => {
-        (grouped[tx.date] ||= []).push(tx);
+        const key = tx.date || 'ไม่ระบุวันที่';
+        (grouped[key] ||= []).push(tx);
     });
 
     let html = '';
     Object.entries(grouped).forEach(([date, items]) => {
-        html += `<div class="tx-group"><div class="tx-date-title">${formatThaiDate(date)}</div>`;
+        const heading = date === 'ไม่ระบุวันที่' ? date : formatThaiDate(date);
+        html += `<div class="tx-group"><div class="tx-date-title">${escapeHtml(heading)}</div>`;
         items.forEach(tx => {
             const category = CATEGORY_MAP[tx.category] || CATEGORY_MAP.other;
             const people = tx.sender || tx.receiver
@@ -680,13 +701,16 @@ function initTxModal() {
         if (event.target === overlay) closeTxModal();
     });
     document.addEventListener('keydown', event => {
-        if (event.key === 'Escape') closeTxModal();
+        if (event.key === 'Escape' && overlay?.classList.contains('show')) {
+            closeTxModal();
+        }
     });
 }
 
 function openTxDetail(id) {
     const tx = state.transactions.find(t => Number(t.id) === Number(id));
     if (!tx) return;
+    lastFocusedBeforeModal = document.activeElement;
     activeTxId = tx.id;
 
     const setVal = (elId, value) => { const el = document.getElementById(elId); if (el) el.value = value; };
@@ -706,12 +730,19 @@ function openTxDetail(id) {
 
     document.getElementById('txModalOverlay')?.classList.add('show');
     document.body.classList.add('modal-open');
+    document.getElementById('txModalCloseBtn')?.focus();
 }
 
 function closeTxModal() {
-    document.getElementById('txModalOverlay')?.classList.remove('show');
+    const overlay = document.getElementById('txModalOverlay');
+    if (!overlay?.classList.contains('show')) return;
+    overlay.classList.remove('show');
     document.body.classList.remove('modal-open');
     activeTxId = null;
+    if (lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === 'function') {
+        lastFocusedBeforeModal.focus();
+    }
+    lastFocusedBeforeModal = null;
 }
 
 async function saveTxDetail() {
@@ -919,11 +950,13 @@ function runSystemDiagnostics() {
     const canvasOK = !!document.createElement('canvas').getContext;
     const tesseractOK = typeof Tesseract !== 'undefined';
     const sweetAlertOK = typeof Swal !== 'undefined';
+    const swOK = 'serviceWorker' in navigator;
     const checks = [
         ['LocalStorage', localStorageOK],
         ['Canvas', canvasOK],
         ['Tesseract.js OCR', tesseractOK],
-        ['SweetAlert2', sweetAlertOK]
+        ['SweetAlert2', sweetAlertOK],
+        ['Service Worker Support', swOK]
     ];
     const allOK = checks.every(c => c[1]);
 
@@ -969,7 +1002,7 @@ function exportTransactionsCSV() {
         csv += `"${csvEscape(tx.id)}","${csvEscape(tx.date)}","${csvEscape(tx.time || '')}","${csvEscape(tx.amount)}","${csvEscape(tx.category)}","${csvEscape(tx.type)}","${csvEscape(tx.sender || '')}","${csvEscape(tx.receiver || '')}","${csvEscape(tx.note || '')}"\n`;
     });
     downloadCSV(csv, `transactions_${state.currentMonth}.csv`);
-    addLog('export_csv', { count: `${state.transactions.length} รายการ` });
+    addLog('export_csv', { count: `${state.transactions.length} รายการ (ทั้งหมด)` });
     notifySuccess('ส่งออก CSV เรียบร้อย');
 }
 
@@ -1013,9 +1046,7 @@ async function clearActivityLogWithCode() {
         cancelButtonText: 'ยกเลิก',
         reverseButtons: true,
         focusCancel: true,
-        inputValidator: value => {
-            if (!value) return 'กรุณากรอกรหัสยืนยัน';
-        }
+        inputValidator: value => (!value ? 'กรุณากรอกรหัสยืนยัน' : undefined)
     });
     if (!codeEntered) return;
 
@@ -1031,8 +1062,12 @@ async function clearActivityLogWithCode() {
     );
     if (!confirmed) return;
 
-    state.logs = [];
-    addLog('clear_logs', { note: 'ลบประวัติกิจกรรมทั้งหมดด้วยรหัสยืนยัน' });
+    state.logs = [{
+        timestamp: new Date().toISOString(),
+        action: 'clear_logs',
+        details: { note: 'ลบประวัติกิจกรรมทั้งหมดด้วยรหัสยืนยัน' }
+    }];
+    save();
     renderLogs();
     await notifySuccess('ลบประวัติกิจกรรมเรียบร้อย');
 }
@@ -1467,13 +1502,15 @@ async function processSlipImage(file) {
 
 function fillSingleScanResult(data) {
     const setVal = (id, value) => { const el = document.getElementById(id); if (el) el.value = value; };
+    const cat = data.category || 'other';
     setVal('resAmount', data.amount || '');
     setVal('resDate', data.date || todayStr());
     setVal('resTime', data.time || '');
-    setVal('resCategory', data.category || 'other');
+    setVal('resCategory', cat);
     setVal('resSender', data.sender || '');
     setVal('resReceiver', data.receiver || '');
     setVal('resNote', data.note || 'โอนผ่านสลิปธนาคาร');
+    selectCategory(cat);
 }
 
 async function saveSingleScannedReceipt() {
